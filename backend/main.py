@@ -93,10 +93,17 @@ def extras_score(a: List[str], b: List[str], metric: str) -> float:
 def major_match(mentor_major: str, target_major: str) -> int:
     return 1 if mentor_major.strip().lower() == target_major.strip().lower() else 0
 
+# Extras scores are floats; the CP-SAT objective needs integers, so they are multiplied by this.
+EXTRAS_SCALE = 1000
+
 def build_model(major, extras, caps):
     """
     Return (model, x, major_sum, extras_sum).
-    x[i,j] ∈ {0,1}, each mentee exactly one mentor, mentor capacity respected.
+    x[i,j] ∈ {0,1}, each mentee at most one mentor, mentor capacity respected,
+    and exactly min(total capacity, #mentees) mentees are matched. So when
+    capacity suffices every mentee is matched, and when mentees outnumber
+    capacity every mentor is filled to capacity and the leftover mentees are
+    the ones whose best possible matches score lowest.
     """
     I = range(len(caps))
     Jn = len(extras[0]) if (extras and len(extras[0]) > 0) else 0
@@ -104,17 +111,20 @@ def build_model(major, extras, caps):
     m = cp_model.CpModel()
     x = {(i, j): m.NewBoolVar(f"x_{i}_{j}") for i in I for j in J}
 
-    # Each mentee exactly one mentor
+    # Each mentee at most one mentor
     for j in J:
-        m.Add(sum(x[i, j] for i in I) == 1)
+        m.Add(sum(x[i, j] for i in I) <= 1)
 
     # Mentor capacity
     for i in I:
         m.Add(sum(x[i, j] for j in J) <= max(0, caps[i]))
 
+    # Match as many mentees as capacity allows (always feasible: complete bipartite graph)
+    m.Add(sum(x.values()) == min(sum(max(0, c) for c in caps), Jn))
+
     # Objectives
     major_sum = sum(major[i][j] * x[i, j] for i in I for j in J)
-    extras_scaled = [[int(round(1000 * extras[i][j])) for j in J] for i in I]
+    extras_scaled = [[int(round(EXTRAS_SCALE * extras[i][j])) for j in J] for i in I]
     extras_sum = sum(extras_scaled[i][j] * x[i, j] for i in I for j in J)
     return m, x, major_sum, extras_sum
 
@@ -147,22 +157,18 @@ def solve(req: SolveRequest) -> Dict[str, Any]:
     extras = [[extras_score(mentors[i].extracurriculars, mentees[j].extracurriculars, req.scoring.extras_metric) for j in J] for i in I]
     caps = [max(0, int(m.capacity)) for m in mentors]
 
-    # Capacity sanity: total capacity must cover mentees
+    # Capacity check: if mentees outnumber total capacity we still solve, filling
+    # every mentor to capacity and reporting the leftover mentees as unassigned.
     total_cap = sum(caps)
-    if total_cap < len(J):
-        cap_by_major = Counter([m.major.strip().lower() for m in mentors for _ in range(max(0, m.capacity))])
-        dem_by_major = Counter([s.target_major.strip().lower() for s in mentees])
+    if total_cap == 0:
         return JSONResponse(
             status_code=400,
             content={
-                "error": "insufficient_capacity",
-                "detail": "Total mentor capacity is less than number of mentees.",
-                "total_capacity": total_cap,
-                "mentees": len(J),
-                "cap_by_major": dict(cap_by_major),
-                "dem_by_major": dict(dem_by_major),
+                "error": "no_capacity",
+                "detail": "Every mentor has capacity 0, so no mentees can be matched. Give mentors a capacity of at least 1.",
             },
         )
+    capacity_shortfall = max(0, len(J) - total_cap)
 
     results: List[Dict[str, Any]] = []
     load = [0] * len(I)
@@ -242,7 +248,9 @@ def solve(req: SolveRequest) -> Dict[str, Any]:
         # ---------- Weighted single-stage ----------
         M = req.scoring.bigM
         model, x, major_sum, extras_sum = build_model(major, extras, caps)
-        model.Maximize(M * major_sum + extras_sum)
+        # extras_sum is in units of EXTRAS_SCALE, so scale the major weight the same way:
+        # bigM is then "how many points of extras overlap one major match is worth".
+        model.Maximize(M * EXTRAS_SCALE * major_sum + extras_sum)
 
         solver = _new_solver()
         t0 = time.perf_counter()
@@ -288,6 +296,7 @@ def solve(req: SolveRequest) -> Dict[str, Any]:
 
     # ---------- Extract solution (use the solver that solved the chosen model) ----------
     I_len, J_len = len(mentors), len(mentees)
+    matched = [False] * J_len
     for i in range(I_len):
         for j in range(J_len):
             try:
@@ -306,13 +315,30 @@ def solve(req: SolveRequest) -> Dict[str, Any]:
                     "extras_score": es
                 })
                 load[i] += 1
+                matched[j] = True
                 mm_total += 1 if mm else 0
                 ex_total += es
+
+    unassigned = [
+        {
+            "mentee": mentees[j].id,
+            "mentee_name": mentees[j].name,
+            "target_major": mentees[j].target_major,
+            "reason": "insufficient_capacity",
+        }
+        for j in range(J_len) if not matched[j]
+    ]
 
     # ---------- Response ----------
     resp: Dict[str, Any] = {
         "objective": {"major_matches": mm_total, "extras_total": ex_total},
         "assignments": results,
+        "unassigned": unassigned,
+        "capacity": {
+            "total_capacity": total_cap,
+            "mentees": J_len,
+            "shortfall": capacity_shortfall,
+        },
         "load_by_mentor": [
             {"mentor": mentors[i].id, "mentor_name": mentors[i].name, "mentees": load[i]}
             for i in range(I_len)
@@ -320,7 +346,8 @@ def solve(req: SolveRequest) -> Dict[str, Any]:
         "metrics": {
             "size": {"mentors": I_len, "mentees": J_len},
             "quality": {
-                "same_major_rate": (mm_total / (J_len or 1)),
+                "same_major_rate": (mm_total / (len(results) or 1)),
+                "matched_rate": (len(results) / (J_len or 1)),
                 "avg_extras": (ex_total / (len(results) or 1)) if results else 0.0
             },
             "solver": solver_metrics
